@@ -5,7 +5,7 @@
 
 import { IPendingSessionItem, isPendingSessionItem } from './pendingSessions.js';
 import { CANVASES_SECTION_ID, ISessionGroupItem, ISessionSection, SessionChatItem, SessionGroupConnectorPosition, SessionListItem, SessionsGrouping, SessionsSorting, isSessionChatItem, isSessionGroupItem, isSessionItem, isSessionPlaceholder, isSessionSection, isSessionShowMore } from './sessionsListCommon.js';
-import { AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, DATE_SECTION_IDS, ENVIRONMENT_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, GROUPS_SECTION_ID, NEW_SESSION_SECTION_ID, QUICK_CHATS_SECTION_ID, RECENTLY_UPDATED_SESSION_THRESHOLD_MS, REPOSITORY_SECTION_PREFIX, WORKSPACES_SECTION_ID, ISessionListWorkspaces, compareWorkspaceRows, createWorkspaceRow, getComparisonGroupSummary, getRepositorySectionId, getSessionListChats, getSessionRepository, getSessionSectionType, getSessionWorkspaceUri, getSessionsRootFolder, groupSessionsForList, groupingHasQuickChatsSection, isComparisonLaunchPending, isQuickChatSession, isSessionGroupingSection, isShortcutSection, keepDateSectionOrder, labelRepositorySections, limitSessionsForList, partitionByDate, sessionMatchesFolder, sessionWorkspaceLabel, sortComparisonGroupMembers, sortSessionListChats, sortSessions, IInboxPlacement } from './sessionsListHelpers.js';
+import { AUTOMATIONS_SECTION_ID, CUSTOMIZATIONS_SECTION_ID, DATE_SECTION_IDS, ENVIRONMENT_SECTION_PREFIX, EXTERNAL_SESSIONS_SECTION_ID, GROUPS_SECTION_ID, NEW_SESSION_SECTION_ID, QUICK_CHATS_SECTION_ID, RECENTLY_UPDATED_SESSION_THRESHOLD_MS, REPOSITORY_SECTION_PREFIX, WORKSPACES_SECTION_ID, IInboxRowOrder, ISessionListWorkspaces, compareInboxRows, compareWorkspaceRows, createWorkspaceRow, getComparisonGroupSummary, getRepositorySectionId, getSessionListChats, getSessionRepository, getSessionSectionType, getSessionWorkspaceUri, getSessionsRootFolder, groupSessionsForList, groupingHasQuickChatsSection, isComparisonLaunchPending, isQuickChatSession, isSessionGroupingSection, isShortcutSection, keepDateSectionOrder, labelRepositorySections, limitSessionsForList, partitionByDate, sessionMatchesFolder, sessionWorkspaceLabel, sortComparisonGroupMembers, sortSessionListChats, sortSessions, IInboxPlacement } from './sessionsListHelpers.js';
 import { compareSessionEnvironments, getWorktreeFilterKeys } from './sessionsListFilters.js';
 import { IObjectTreeElement, ObjectTreeElementCollapseState } from '../../../../../base/browser/ui/tree/tree.js';
 import { distinct } from '../../../../../base/common/arrays.js';
@@ -14,12 +14,13 @@ import { IExtUri, isEqual } from '../../../../../base/common/resources.js';
 import { isDefined } from '../../../../../base/common/types.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { localize } from '../../../../../nls.js';
-import { IChat, ISession, ISessionEnvironment } from '../../../../services/sessions/common/session.js';
+import { IChat, ISession, ISessionEnvironment, SessionStatus } from '../../../../services/sessions/common/session.js';
 import { ISessionSectionOrderService } from '../../../../services/sessions/browser/sessionSectionOrderService.js';
 import { ISessionGroup, SessionGroupTree, getSessionGroupIdOfSection, getSessionGroupSectionId } from '../sessionGroupsService.js';
 import { SessionSortEntry, SessionSortMode } from '../sessionsListModelService.js';
 import { getSessionComparisonHarnessLabel, ISessionComparison, SessionComparisonParticipantRole } from '../../common/sessionComparison.js';
 import { IInboxSessionAttention, InboxNotificationPriority } from '../../common/sessionAttentionService.js';
+import { InboxPriorityOrder } from '../../common/sessionConfig.js';
 import { getSessionInboxPriority, getSessionInboxSection, SessionInboxSection, SessionInboxState, sessionInboxSections } from '../../common/sessionInbox.js';
 
 export const SHOW_MORE_FOLDERS_LABEL = '__more_folders__';
@@ -281,6 +282,7 @@ export interface ISessionsListModelInput {
 	readonly getProviderEnvironmentId: (providerId: string) => string | undefined;
 	readonly inboxAttention: ReadonlyMap<string, IInboxSessionAttention>;
 	readonly getInboxState: (session: ISession) => SessionInboxState | undefined;
+	readonly inboxPriorityOrder: InboxPriorityOrder;
 	readonly savedSectionCollapseState: ReadonlyMap<string, boolean>;
 	readonly collapsedSessionResources: ReadonlySet<string>;
 	readonly sessionGroupExpansion: ReadonlyMap<string, boolean>;
@@ -446,6 +448,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 		getProviderEnvironmentId,
 		inboxAttention,
 		getInboxState,
+		inboxPriorityOrder,
 		collapsedSessionResources,
 		sessionGroupExpansion,
 		hasFindPattern,
@@ -548,6 +551,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 		quickChatsInTimeGrouping,
 		hasQuickChatsSection,
 		listWorkspaces,
+		inboxPriorityOrder,
 		now,
 	);
 
@@ -893,17 +897,31 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 	};
 
 	const sortComparisonChildren = (nodes: IObjectTreeElement<SessionListItem>[]): IObjectTreeElement<SessionListItem>[] => {
+		const sortable = (element: SessionListItem): element is ISession | ISessionGroupItem => isSessionItem(element) || (isSessionGroupItem(element) && !!element.comparison);
 		const getEntry = (element: ISession | ISessionGroupItem): SessionSortEntry =>
 			isSessionGroupItem(element) ? comparisonSortEntry(element.group.id) : element;
-		const key = (child: IObjectTreeElement<SessionListItem>) => isSessionItem(child.element) || (isSessionGroupItem(child.element) && child.element.comparison)
-			? inbox ? (sorting === SessionsSorting.Created ? getEntry(child.element).createdAt : getEntry(child.element).updatedAt.get()).getTime()
-				: getSortKey(getEntry(child.element), sorting)
-			: Number.NEGATIVE_INFINITY;
-		const priority = (child: IObjectTreeElement<SessionListItem>) => !inbox ? InboxNotificationPriority.Later
-			: isSessionItem(child.element) ? getInboxPriority(child.element)
+		if (!inbox) {
+			const key = (child: IObjectTreeElement<SessionListItem>) => sortable(child.element)
+				? getSortKey(getEntry(child.element), sorting)
+				: Number.NEGATIVE_INFINITY;
+			return nodes.sort((a, b) => key(b) - key(a));
+		}
+		const time = (element: SessionListItem) => {
+			if (!sortable(element)) {
+				return Number.NEGATIVE_INFINITY;
+			}
+			const entry = getEntry(element);
+			return (sorting === SessionsSorting.Created ? entry.createdAt : entry.updatedAt.get()).getTime();
+		};
+		const row = (child: IObjectTreeElement<SessionListItem>): IInboxRowOrder => ({
+			time: time(child.element),
+			needsInput: isSessionItem(child.element) ? child.element.status.get() === SessionStatus.NeedsInput
+				: isSessionGroupItem(child.element) && child.element.sessions.some(session => session.status.get() === SessionStatus.NeedsInput),
+			priority: isSessionItem(child.element) ? getInboxPriority(child.element)
 				: isSessionGroupItem(child.element) ? Math.min(InboxNotificationPriority.Later, ...child.element.sessions.map(session => getInboxPriority(session)))
-					: InboxNotificationPriority.Later;
-		return nodes.sort((a, b) => priority(a) - priority(b) || key(b) - key(a));
+					: InboxNotificationPriority.Later,
+		});
+		return nodes.sort((a, b) => compareInboxRows(row(a), row(b), sorting, inboxPriorityOrder));
 	};
 
 	const renderSection = (section: ISessionSection, renderedSessions: readonly ISession[] = section.sessions): IObjectTreeElement<SessionListItem> => {

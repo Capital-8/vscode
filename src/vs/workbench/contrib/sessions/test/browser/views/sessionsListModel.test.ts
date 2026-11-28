@@ -17,6 +17,7 @@ import { GROUPS_SECTION_ID, QUICK_CHATS_SECTION_ID, RECENTLY_UPDATED_SESSION_THR
 import { buildSessionsListModel, computeRenderValidUntil, EMPTY_SESSIONS_LIST_RENDER_SNAPSHOT, FOUR_DAYS_MS, ISessionsListModelGroups, ISessionsListModelInput, SCOPE_EMPTY_PLACEHOLDER_ID } from '../../../browser/views/sessionsListModel.js';
 import { IInboxSessionAttention, InboxNotificationPriority, InboxTab } from '../../../common/sessionAttentionService.js';
 import { ISessionComparison, SessionComparisonParticipantRole } from '../../../common/sessionComparison.js';
+import { InboxPriorityOrder } from '../../../common/sessionConfig.js';
 import { SessionInboxSection } from '../../../common/sessionInbox.js';
 
 suite('Sessions - SessionsListModel', () => {
@@ -161,6 +162,7 @@ suite('Sessions - SessionsListModel', () => {
 			getProviderEnvironmentId: () => undefined,
 			inboxAttention: new Map(),
 			getInboxState: () => undefined,
+			inboxPriorityOrder: InboxPriorityOrder.HeadStart,
 			savedSectionCollapseState: new Map(),
 			collapsedSessionResources: new Set(),
 			sessionGroupExpansion: new Map(),
@@ -532,6 +534,40 @@ suite('Sessions - SessionsListModel', () => {
 			],
 			renderedPinned: ['workspace:Alpha'],
 			betaCollapsed: true,
+		});
+	});
+
+	test('orders Inbox rows using inboxPriorityOrder (HeadStart vs Strict) with NeedsInput always first', () => {
+		const needsInputOld = createSession('input', { status: SessionStatus.NeedsInput, updatedAt: NOW - 5 * 86_400_000 });
+		const failingOld = createSession('failing', { status: SessionStatus.Completed, updatedAt: NOW - 3 * 86_400_000 });
+		const recentLater = createSession('recent', { status: SessionStatus.Completed, updatedAt: NOW - 1_000 });
+		const attention = new Map<string, IInboxSessionAttention>([
+			['input', { tab: InboxTab.ReadyForYou, priority: InboxNotificationPriority.Now, notificationIds: ['n1'], isHistoricalCompletion: false }],
+			['failing', { tab: InboxTab.ReadyForYou, priority: InboxNotificationPriority.Now, notificationIds: ['n2'], isHistoricalCompletion: false }],
+			['recent', { tab: InboxTab.ReadyForYou, priority: InboxNotificationPriority.Later, notificationIds: ['n3'], isHistoricalCompletion: false }],
+		]);
+
+		const headStart = buildSessionsListModel(createInput({
+			grouping: SessionsGrouping.Inbox,
+			sorting: SessionsSorting.Updated,
+			sessions: [needsInputOld, failingOld, recentLater],
+			inboxAttention: attention,
+			inboxPriorityOrder: InboxPriorityOrder.HeadStart,
+		}));
+		const strict = buildSessionsListModel(createInput({
+			grouping: SessionsGrouping.Inbox,
+			sorting: SessionsSorting.Updated,
+			sessions: [needsInputOld, failingOld, recentLater],
+			inboxAttention: attention,
+			inboxPriorityOrder: InboxPriorityOrder.Strict,
+		}));
+
+		assert.deepStrictEqual({
+			headStart: describeNodes(headStart.children),
+			strict: describeNodes(strict.children),
+		}, {
+			headStart: [{ section: SessionInboxSection.ReadyForYou, children: [{ session: 'input' }, { session: 'recent' }, { session: 'failing' }] }],
+			strict: [{ section: SessionInboxSection.ReadyForYou, children: [{ session: 'failing' }, { session: 'input' }, { session: 'recent' }] }],
 		});
 	});
 });
