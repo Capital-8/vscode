@@ -112,6 +112,7 @@ suite('Sessions - SessionsListModel', () => {
 			scoped: false,
 			hasSessionScope: false,
 			scopeBar: false,
+			scopePickFixed: false,
 			listsQuickChats: true,
 			quickChatsInTimeGrouping: false,
 			offersWorktreeFilter: true,
@@ -412,13 +413,27 @@ suite('Sessions - SessionsListModel', () => {
 			isSessionInScope: () => false,
 		}));
 
+		const fixedPickEnvFlag: boolean[] = [];
+		buildSessionsListModel(createInput({
+			grouping: SessionsGrouping.Workspace,
+			sessions: [here],
+			scopeBar: true,
+			scopePickFixed: true,
+			matchesFilter: (_session, environmentPickedByBar) => {
+				fixedPickEnvFlag.push(environmentPickedByBar);
+				return true;
+			},
+		}));
+
 		assert.deepStrictEqual({
 			barTree: describeNodes(barQuickOnly.children),
 			scopedByBar: observedScopedByBar,
+			fixedPickEnvFlag,
 			emptyTree: describeNodes(emptySessionScope.children),
 		}, {
 			barTree: [{ section: QUICK_CHATS_SECTION_ID, children: [{ session: 'quick' }] }],
 			scopedByBar: [true],
+			fixedPickEnvFlag: [false],
 			emptyTree: [{ placeholder: SCOPE_EMPTY_PLACEHOLDER_ID }],
 		});
 	});

@@ -107,7 +107,7 @@ import { getChatMoveDestinations, getSessionMoveDestinations, getSessionsListCha
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
 import { InboxAutoAdvanceSpotlight } from './inboxAutoAdvanceSpotlight.js';
 import { ONBOARDING_ENABLED_CONFIG } from '../../../onboarding/common/onboardingScenarioService.js';
-import { ILogService } from '../../../../../platform/log/common/log.js';
+import { canLog, ILogService, LogLevel } from '../../../../../platform/log/common/log.js';
 import { ListViewTargetSector } from '../../../../../base/browser/ui/list/listView.js';
 import { ISessionsProvidersService } from '../sessionsProvidersService.js';
 import { createSessionSummaryHover, getChatSummaryHoverData, getDistinctChatHarnessLabel } from '../sessionHoverContent.js';
@@ -119,7 +119,7 @@ import { IEditorService } from '../../../../services/editor/common/editorService
 import { ICustomViewService } from '../customView.js';
 import { IOpenAICustomizationsCommandOptions, OPEN_AI_CUSTOMIZATIONS_COMMAND_ID } from '../customizationsConstants.js';
 import { ChatCustomizationsTelemetry } from '../../../chat/browser/aiCustomization/chatCustomizationsTelemetry.js';
-import { NEW_SESSION_ACTION_ID } from '../../common/chatConstants.js';
+import { NEW_SESSION_ACTION_ID, SESSIONS_LIST_WORKSPACES_FILTER_SETTING } from '../../common/chatConstants.js';
 import { Menus } from '../menus.js';
 import { ISessionAgentMergeService } from '../sessionAgentMerge.js';
 import { BlockedSessionReason, BlockedSessions } from '../blockedSessions.js';
@@ -331,7 +331,6 @@ interface ISessionsListControlOptions {
 	/** List-side window scope; providers retain their complete inventories. */
 	readonly sessionScope?: IObservable<ReadonlySet<string> | undefined>;
 	readonly pendingSessionScope?: IObservable<((item: IPendingSessionItem) => boolean) | undefined>;
-	readonly scopeBar?: IObservable<boolean>;
 	/**
 	 * Whether grouping by time lists the sessions without a workspace in the "Chats" section, flat, as the other groupings
 	 * do, rather than among the time sections; it does not by default. A {@link scoped} list has no Chats section at all.
@@ -342,6 +341,17 @@ interface ISessionsListControlOptions {
 	 * `sessions.list.inboxAutoAdvance` setting chooses; it does by default. Where it does not, replies stay in the current chat.
 	 */
 	readonly inboxAutoAdvance?: boolean;
+	/**
+	 * Whether the list shows the sessions of the workspace and environment picked in its scope bar, as Inbox Mode does,
+	 * in every grouping: then the bar's environment replaces the Environment filter.
+	 */
+	readonly scopeBar?: IObservable<boolean>;
+	/**
+	 * Whether the workspace scope bar's pick is fixed while it scopes every grouping ({@link scopeBar}), such as while a
+	 * window with a folder is in Agents mode without its bar: then the Environment filter applies, as the bar picks no
+	 * environment. The filters themselves keep a fixed pick on reset.
+	 */
+	readonly scopePickFixed?: IObservable<boolean>;
 	onSessionOpen(resource: URI, preserveFocus: boolean, sideBySide: boolean): void | Promise<void>;
 
 	/**
@@ -351,8 +361,8 @@ interface ISessionsListControlOptions {
 	 * omitted, opens are not gated.
 	 */
 	canOpenSession?(session: ISession): Promise<boolean>;
-	/** Whether the Worktrees filter applies, as it does outside the Agents window. Defaults to `true`. */
-	readonly offersWorktreeFilter?: boolean;
+	/** Whether the Worktrees filter applies, as it does where the list offers worktree grouping. Defaults to `true`. */
+	readonly offersWorktreeFilter?: IObservable<boolean>;
 	/**
 	 * Whether it lists quick chats, which have no workspace: as the Agents window and an editor window without a folder do,
 	 * and an editor window with one does not. It lists them again, or no longer, as this changes. Defaults to listing them.
@@ -587,6 +597,7 @@ export class SessionsList extends Disposable implements ISessionsList {
 	 */
 	private readonly chatRowHeightReconcile = this._register(new MutableDisposable());
 	private readonly automationSessions = observableValue<readonly ISession[]>(this, []);
+	private lastFilteredSessionsLog: string | undefined;
 	private readonly collapsedSessionIds = observableValue<ReadonlySet<string>>(this, new Set());
 	/**
 	 * Session IDs whose hierarchy indent/connector guides show while the pointer
@@ -693,6 +704,19 @@ export class SessionsList extends Disposable implements ISessionsList {
 
 	private isInboxLayout(): boolean {
 		return this.options.grouping() === SessionsGrouping.Inbox;
+	}
+
+	/** Whether the list shows only the sessions of its scope bar's picks: in Inbox Mode, and wherever the bar shows. */
+	private isScopedByBar(): boolean {
+		return this.isInboxLayout() || this.options.scopeBar?.get() === true;
+	}
+
+	/**
+	 * Whether the bar's environment picker replaces the Environment filter: wherever the bar shows. A fixed pick without
+	 * the bar keeps the Environment filter.
+	 */
+	private isEnvironmentPickedByBar(): boolean {
+		return this.isInboxLayout() || (this.options.scopeBar?.get() === true && this.options.scopePickFixed?.get() !== true);
 	}
 
 	/** The chat the main window shows, which its row reflects as the open one. */
@@ -1127,6 +1151,9 @@ export class SessionsList extends Disposable implements ISessionsList {
 		}
 		if (this.options.scopeBar) {
 			this._register(runOnChange(this.options.scopeBar, () => this.update()));
+		}
+		if (this.options.scopePickFixed) {
+			this._register(runOnChange(this.options.scopePickFixed, () => this.update()));
 		}
 
 		const indentGuides = new SessionsListIndentGuides<SessionListItem>(element => this.getRowIndent(element), () => this.tree);
@@ -1662,6 +1689,9 @@ export class SessionsList extends Disposable implements ISessionsList {
 		if (this.options.listsQuickChats) {
 			this._register(runOnChange(this.options.listsQuickChats, () => this.scheduleListUpdate()));
 		}
+		if (this.options.offersWorktreeFilter) {
+			this._register(runOnChange(this.options.offersWorktreeFilter, () => this.scheduleListUpdate()));
+		}
 		if (this.options.schedulingEnabled || this.options.scheduledSessions || this.options.scheduledSessionResources) {
 			this._register(autorun(reader => {
 				this.options.schedulingEnabled?.read(reader);
@@ -1803,6 +1833,23 @@ export class SessionsList extends Disposable implements ISessionsList {
 		}
 	}
 
+	/** Traces which sessions the filters hide, by harness, environment and the application they were created in. */
+	private logFilteredSessions(unfiltered: readonly ISession[], filtered: readonly ISession[]): void {
+		const shown = new Set(filtered);
+		const hidden = new Map<string, number>();
+		for (const session of unfiltered) {
+			if (!shown.has(session)) {
+				const key = `${session.harness}/${session.environment}/${session.application.get().id}`;
+				hidden.set(key, (hidden.get(key) ?? 0) + 1);
+			}
+		}
+		const message = `[SessionsList] filters hide ${unfiltered.length - filtered.length} of ${unfiltered.length} sessions (harness/environment/application): ${[...hidden].map(([key, count]) => `${key}: ${count}`).join(', ')}`;
+		if (message !== this.lastFilteredSessionsLog) {
+			this.lastFilteredSessionsLog = message;
+			this.logService.trace(message);
+		}
+	}
+
 	update(expandAll?: boolean): void {
 		this.pendingListUpdate.clear();
 		if (this.refreshPending) {
@@ -1818,6 +1865,9 @@ export class SessionsList extends Disposable implements ISessionsList {
 		const scoped = this.options.scoped?.get() === true;
 		const hasSessionScope = this.options.sessionScope?.get() !== undefined;
 		const scopeBar = this.options.scopeBar?.get() === true;
+		const scopePickFixed = this.options.scopePickFixed?.get() === true;
+		const scopedByBar = this.isScopedByBar();
+		const environmentPickedByBar = this.isEnvironmentPickedByBar();
 		const listWorkspaces = separateGroupsAndWorkspaces ? this.createListWorkspaces(scoped || hasSessionScope || scopeBar) : undefined;
 		const scopedProviderIds = this._agentHostFilterService.selectedHost?.providerIds;
 		const scheduledOnly = !!(this.options.schedulingEnabled?.get() && this.filters.isScheduledOnly());
@@ -1825,7 +1875,7 @@ export class SessionsList extends Disposable implements ISessionsList {
 		const pendingDraftItems = [
 			...(this.options.scheduledSessions?.get() ?? []),
 			...(scheduledOnly ? [] : draftsSection?.items ?? []),
-		].filter(item => matchesPendingSession(item, this.filters, inbox || scopeBar, scopedProviderIds)
+		].filter(item => matchesPendingSession(item, this.filters, scopedByBar, environmentPickedByBar, scopedProviderIds)
 			&& (this.options.pendingSessionScope?.get()?.(item) ?? true));
 		const showNavigationShortcuts = this.options.showNavigationShortcuts?.() === true;
 
@@ -1849,9 +1899,10 @@ export class SessionsList extends Disposable implements ISessionsList {
 			scoped,
 			hasSessionScope,
 			scopeBar,
+			scopePickFixed,
 			listsQuickChats: this.options.listsQuickChats?.get() ?? true,
 			quickChatsInTimeGrouping: !!this.options.quickChatsInTimeGrouping,
-			offersWorktreeFilter: this.options.offersWorktreeFilter !== false,
+			offersWorktreeFilter: this.options.offersWorktreeFilter?.get() !== false,
 			excludeArchived: this._excludeArchived,
 			excludeArchivedIsDefault: this._excludeArchivedIsDefault,
 			archivedSessionsAvailable: this._sessionsManagementService.archivedSessionItems.get().available,
@@ -1868,7 +1919,7 @@ export class SessionsList extends Disposable implements ISessionsList {
 			activeSession: this._mainWindowShown.get()?.session,
 			onboardingSession: this.onboardingTarget.get()?.session,
 			scopedProviderIds,
-			matchesFilter: (session, scopedByBar, availableWorktrees) => this.filters.matches(session, scopedByBar, availableWorktrees),
+			matchesFilter: (session, envPickedByBar, availableWorktrees) => this.filters.matches(session, envPickedByBar, availableWorktrees),
 			matchesInboxScope: session => this.filters.matchesInboxScope(session),
 			hasInboxScope: this.filters.hasInboxScope,
 			scheduledOnly,
@@ -1942,6 +1993,9 @@ export class SessionsList extends Disposable implements ISessionsList {
 	}
 
 	private applyModelResult(result: ReturnType<typeof buildSessionsListModel>, inbox: boolean, separateGroupsAndWorkspaces: boolean): void {
+		if (result.filterTrace && canLog(this.logService.getLevel(), LogLevel.Trace)) {
+			this.logFilteredSessions(result.filterTrace.unfiltered, result.filterTrace.filtered);
+		}
 		if (result.migratedCollapseStateKeys.length > 0) {
 			const state = this.readSectionCollapseState();
 			for (const migration of result.migratedCollapseStateKeys) {
@@ -2563,7 +2617,11 @@ export class SessionsList extends Disposable implements ISessionsList {
 	}
 
 	private revealOnboardingTarget(session: ISession, archiveAction: boolean): IDisposable & { readonly targetId: string } {
-		if ((this.isInboxLayout() || this.options.scopeBar?.get()) && !this.filters.matchesInboxScope(session)) {
+		if (this.isScopedByBar() && !this.filters.matchesInboxScope(session)) {
+			// A fixed pick can't be reset: the pick is fixed only while the workspaces filter is off, so the user is pointed to it
+			if (this.options.scopePickFixed?.get()) {
+				throw new Error(localize('sessionsList.outsideFixedScope', "This session is outside the folders of this window. To reveal it, turn on the '{0}' setting and pick its workspace.", SESSIONS_LIST_WORKSPACES_FILTER_SETTING));
+			}
 			throw new Error(this.isInboxLayout()
 				? localize('sessionsList.outsideInboxScope', "This session is outside the current Inbox scope. Reset the scope to reveal it.")
 				: localize('sessionsList.outsideSessionsScope', "This session is outside the current Sessions scope. Reset the scope to reveal it."));
@@ -5506,6 +5564,8 @@ export class SessionsList extends Disposable implements ISessionsList {
 		};
 		const workspace = session.workspace.get();
 		add('folder', workspace?.label);
+		// The name of the workspace file it was created in, which Group by Workspace lists it under
+		add('folder', workspace?.workspaceConfig?.name);
 		for (const folder of workspace?.folders ?? []) {
 			add('folder', folder.name);
 		}

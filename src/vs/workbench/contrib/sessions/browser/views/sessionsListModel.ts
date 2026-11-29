@@ -232,6 +232,7 @@ export interface ISessionsListModelInput {
 	readonly scoped: boolean;
 	readonly hasSessionScope: boolean;
 	readonly scopeBar: boolean;
+	readonly scopePickFixed: boolean;
 	readonly listsQuickChats: boolean;
 	readonly quickChatsInTimeGrouping: boolean;
 	readonly offersWorktreeFilter: boolean;
@@ -251,7 +252,7 @@ export interface ISessionsListModelInput {
 	readonly activeSession: ISession | undefined;
 	readonly onboardingSession: ISession | undefined;
 	readonly scopedProviderIds: readonly string[] | undefined;
-	readonly matchesFilter: (session: ISession, scopedByBar: boolean, availableWorktrees: ReadonlySet<string>) => boolean;
+	readonly matchesFilter: (session: ISession, environmentPickedByBar: boolean, availableWorktrees: ReadonlySet<string>) => boolean;
 	readonly matchesInboxScope: (session: ISession) => boolean;
 	readonly hasInboxScope: boolean;
 	readonly scheduledOnly: boolean;
@@ -309,11 +310,20 @@ export interface ISessionsListModelResult {
 		readonly showArchivedByDefault: boolean;
 		readonly groupExternalSessions: boolean;
 	};
+	/** Sessions before and after filter matching when any were hidden, for trace logging. */
+	readonly filterTrace: {
+		readonly unfiltered: readonly ISession[];
+		readonly filtered: readonly ISession[];
+	} | undefined;
 }
 
 export interface ISessionsListFilterResult {
 	readonly filteredSessions: ISession[];
 	readonly triggerShowArchivedByDefault: boolean;
+	readonly filterTrace: {
+		readonly unfiltered: readonly ISession[];
+		readonly filtered: readonly ISession[];
+	} | undefined;
 }
 
 export interface IPrecomputedInboxFilter extends ISessionsListFilterResult {
@@ -330,6 +340,7 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 		sessions,
 		grouping,
 		scopeBar,
+		scopePickFixed,
 		listsQuickChats,
 		offersWorktreeFilter,
 		excludeArchived,
@@ -350,6 +361,7 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 
 	const inbox = grouping === SessionsGrouping.Inbox;
 	const scopedByBar = inbox || scopeBar;
+	const environmentPickedByBar = inbox || (scopeBar && !scopePickFixed);
 	const isEligible = (session: ISession) => isSessionInScope(session) && (listsQuickChats || !isQuickChatSession(session));
 	let filtered = sessions.filter(isEligible);
 	const availableWorktrees = offersWorktreeFilter ? getWorktreeFilterKeys(filtered, () => true, extUri) : new Set<string>();
@@ -357,7 +369,9 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 		const scopedProviders = new Set(scopedProviderIds);
 		filtered = filtered.filter(s => scopedProviders.has(s.providerId));
 	}
-	filtered = filtered.filter(session => matchesFilter(session, scopedByBar, availableWorktrees));
+	const unfiltered = filtered;
+	filtered = filtered.filter(session => matchesFilter(session, environmentPickedByBar, availableWorktrees));
+	const filterTrace = filtered.length !== unfiltered.length ? { unfiltered, filtered } : undefined;
 	if (scheduledOnly) {
 		filtered = filtered.filter(session => scheduledSessionResources?.has(session.resource.toString()));
 	}
@@ -387,7 +401,7 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 		return !comparison || !isComparisonLaunchPending(comparison);
 	});
 
-	return { filteredSessions: filtered, triggerShowArchivedByDefault };
+	return { filteredSessions: filtered, triggerShowArchivedByDefault, filterTrace };
 }
 
 /**
@@ -458,6 +472,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 	} = input;
 
 	const inbox = grouping === SessionsGrouping.Inbox;
+	const scopedByBar = inbox || scopeBar;
 	const hasQuickChatsSection = scopeBar || !scoped;
 	const quickChatsInTimeGrouping = input.quickChatsInTimeGrouping && hasQuickChatsSection;
 	const renderValidUntil = computeRenderValidUntil(sessions, now);
@@ -469,7 +484,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 	);
 
 	// Filter sessions and compute Inbox placements (reusing precomputed results when provided)
-	const { filteredSessions: filtered, triggerShowArchivedByDefault } = precomputedInbox ?? filterSessionsForList(input);
+	const { filteredSessions: filtered, triggerShowArchivedByDefault, filterTrace } = precomputedInbox ?? filterSessionsForList(input);
 	const revealedSessionIds = [activeSession, onboardingSession].flatMap(session => session ? [session.sessionId] : []);
 	const scope = (scoped || hasSessionScope || scopeBar)
 		? new Set(sessions.filter(isSessionInScope).map(session => session.sessionId))
@@ -609,10 +624,10 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 			if (!comparison) {
 				continue;
 			}
-			const comparisonSessions = inbox && hasInboxScope
+			const comparisonSessions = scopedByBar && hasInboxScope
 				? sortedMembersByGroupId.get(group.id)!
 				: getComparisonSessions(comparison, getSessionByResource);
-			if ((inbox && hasInboxScope && comparisonSessions.length === 0) || !isComparisonInScope(comparison)) {
+			if ((scopedByBar && hasInboxScope && comparisonSessions.length === 0) || !isComparisonInScope(comparison)) {
 				continue;
 			}
 			const environmentId = grouping === SessionsGrouping.Environment
@@ -665,7 +680,8 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 							? { id: sectionId, label: repository.name, repository, sessions: [] }
 							: {
 								id: sectionId,
-								collapseStateId: comparison.workspace ? `workspace:${comparison.workspace.toString()}` : QUICK_CHATS_SECTION_ID,
+								// As the section of its sessions would, one of a workspace file keeps its state under its own id
+								collapseStateId: !comparison.workspace ? QUICK_CHATS_SECTION_ID : comparisonSessions.some(session => session.workspace.get()?.workspaceConfig) ? undefined : `workspace:${comparison.workspace.toString()}`,
 								label: workspaceLabel,
 								sessions: [],
 							});
@@ -1341,6 +1357,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 			showArchivedByDefault: triggerShowArchivedByDefault,
 			groupExternalSessions: triggerGroupExternalSessions,
 		},
+		filterTrace,
 	};
 }
 
