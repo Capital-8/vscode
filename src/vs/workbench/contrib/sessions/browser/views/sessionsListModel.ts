@@ -232,6 +232,7 @@ export interface ISessionsListModelInput {
 	readonly scoped: boolean;
 	readonly hasSessionScope: boolean;
 	readonly scopeBar: boolean;
+	readonly scopeChips: boolean;
 	readonly scopePickFixed: boolean;
 	readonly listsQuickChats: boolean;
 	readonly quickChatsInTimeGrouping: boolean;
@@ -252,7 +253,7 @@ export interface ISessionsListModelInput {
 	readonly activeSession: ISession | undefined;
 	readonly onboardingSession: ISession | undefined;
 	readonly scopedProviderIds: readonly string[] | undefined;
-	readonly matchesFilter: (session: ISession, environmentPickedByBar: boolean, availableWorktrees: ReadonlySet<string>) => boolean;
+	readonly matchesFilter: (session: ISession, ignoreEnvironmentExclusions: boolean, availableWorktrees: ReadonlySet<string>) => boolean;
 	readonly matchesInboxScope: (session: ISession) => boolean;
 	readonly hasInboxScope: boolean;
 	readonly scheduledOnly: boolean;
@@ -340,6 +341,7 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 		sessions,
 		grouping,
 		scopeBar,
+		scopeChips,
 		scopePickFixed,
 		listsQuickChats,
 		offersWorktreeFilter,
@@ -360,8 +362,9 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 	} = input;
 
 	const inbox = grouping === SessionsGrouping.Inbox;
-	const scopedByBar = inbox || scopeBar;
-	const environmentPickedByBar = inbox || (scopeBar && !scopePickFixed);
+	const appliesScopeFilters = scopePickFixed || scopeBar || scopeChips;
+	const scopedByBar = inbox || appliesScopeFilters;
+	const ignoreEnvironmentExclusions = inbox || (scopeBar && !scopePickFixed);
 	const isEligible = (session: ISession) => isSessionInScope(session) && (listsQuickChats || !isQuickChatSession(session));
 	let filtered = sessions.filter(isEligible);
 	const availableWorktrees = offersWorktreeFilter ? getWorktreeFilterKeys(filtered, () => true, extUri) : new Set<string>();
@@ -370,7 +373,7 @@ export function filterSessionsForList(input: ISessionsListModelInput): ISessions
 		filtered = filtered.filter(s => scopedProviders.has(s.providerId));
 	}
 	const unfiltered = filtered;
-	filtered = filtered.filter(session => matchesFilter(session, environmentPickedByBar, availableWorktrees));
+	filtered = filtered.filter(session => matchesFilter(session, ignoreEnvironmentExclusions, availableWorktrees));
 	const filterTrace = filtered.length !== unfiltered.length ? { unfiltered, filtered } : undefined;
 	if (scheduledOnly) {
 		filtered = filtered.filter(session => scheduledSessionResources?.has(session.resource.toString()));
@@ -421,6 +424,8 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 		scoped,
 		hasSessionScope,
 		scopeBar,
+		scopeChips,
+		scopePickFixed,
 		excludeArchived,
 		archivedSessionsAvailable,
 		archivedSectionLabel,
@@ -472,7 +477,8 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 	} = input;
 
 	const inbox = grouping === SessionsGrouping.Inbox;
-	const scopedByBar = inbox || scopeBar;
+	const appliesScopeFilters = scopePickFixed || scopeBar || scopeChips;
+	const scopedByBar = inbox || appliesScopeFilters;
 	const hasQuickChatsSection = scopeBar || !scoped;
 	const quickChatsInTimeGrouping = input.quickChatsInTimeGrouping && hasQuickChatsSection;
 	const renderValidUntil = computeRenderValidUntil(sessions, now);
@@ -486,7 +492,7 @@ export function buildSessionsListModel(input: ISessionsListModelInput, precomput
 	// Filter sessions and compute Inbox placements (reusing precomputed results when provided)
 	const { filteredSessions: filtered, triggerShowArchivedByDefault, filterTrace } = precomputedInbox ?? filterSessionsForList(input);
 	const revealedSessionIds = [activeSession, onboardingSession].flatMap(session => session ? [session.sessionId] : []);
-	const scope = (scoped || hasSessionScope || scopeBar)
+	const scope = (scoped || hasSessionScope || appliesScopeFilters)
 		? new Set(sessions.filter(isSessionInScope).map(session => session.sessionId))
 		: undefined;
 	const isComparisonInScope = (comparison: ISessionComparison) => !scope || getComparisonSessions(comparison, getSessionByResource).some(session => scope.has(session.sessionId));

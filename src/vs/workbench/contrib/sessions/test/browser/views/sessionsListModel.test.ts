@@ -112,6 +112,7 @@ suite('Sessions - SessionsListModel', () => {
 			scoped: false,
 			hasSessionScope: false,
 			scopeBar: false,
+			scopeChips: false,
 			scopePickFixed: false,
 			listsQuickChats: true,
 			quickChatsInTimeGrouping: false,
@@ -419,21 +420,37 @@ suite('Sessions - SessionsListModel', () => {
 			sessions: [here],
 			scopeBar: true,
 			scopePickFixed: true,
-			matchesFilter: (_session, environmentPickedByBar) => {
-				fixedPickEnvFlag.push(environmentPickedByBar);
+			matchesFilter: (_session, ignoreEnvExclusions) => {
+				fixedPickEnvFlag.push(ignoreEnvExclusions);
 				return true;
 			},
+		}));
+
+		const chipsEnvFlag: boolean[] = [];
+		const chipsEmpty = buildSessionsListModel(createInput({
+			grouping: SessionsGrouping.Workspace,
+			sessions: [here],
+			scopeChips: true,
+			matchesFilter: (_session, ignoreEnvExclusions) => {
+				chipsEnvFlag.push(ignoreEnvExclusions);
+				return true;
+			},
+			matchesInboxScope: () => false,
 		}));
 
 		assert.deepStrictEqual({
 			barTree: describeNodes(barQuickOnly.children),
 			scopedByBar: observedScopedByBar,
 			fixedPickEnvFlag,
+			chipsEnvFlag,
+			chipsTree: describeNodes(chipsEmpty.children),
 			emptyTree: describeNodes(emptySessionScope.children),
 		}, {
 			barTree: [{ section: QUICK_CHATS_SECTION_ID, children: [{ session: 'quick' }] }],
 			scopedByBar: [true],
 			fixedPickEnvFlag: [false],
+			chipsEnvFlag: [false],
+			chipsTree: [{ placeholder: SCOPE_EMPTY_PLACEHOLDER_ID }],
 			emptyTree: [{ placeholder: SCOPE_EMPTY_PLACEHOLDER_ID }],
 		});
 	});

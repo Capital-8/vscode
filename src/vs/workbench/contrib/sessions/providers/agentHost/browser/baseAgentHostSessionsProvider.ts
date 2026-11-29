@@ -16,7 +16,7 @@ import { Disposable, DisposableMap, DisposableStore, IDisposable, IReference, Mu
 import { CounterSet, mapsStrictEqualIgnoreOrder, ResourceMap, ResourceSet } from '../../../../../../base/common/map.js';
 import { deepClone, equals } from '../../../../../../base/common/objects.js';
 import { constObservable, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, mapObservableArrayCached, observableFromEvent, observableSignal, observableSignalFromEvent, observableValueOpts, recomputeInitiallyAndOnChange, runOnChange, subtransaction, transaction, waitForState, autorun, observableValue } from '../../../../../../base/common/observable.js';
-import { basename, dirname, extUriBiasedIgnorePathCase, extUriIgnorePathCase, getComparisonKey, isEqual, isEqualOrParent, joinPath, relativePath } from '../../../../../../base/common/resources.js';
+import { basename, dirname, extUriIgnorePathCase, getComparisonKey, isEqual, isEqualOrParent, joinPath, relativePath } from '../../../../../../base/common/resources.js';
 import { themeColorFromId, ThemeIcon } from '../../../../../../base/common/themables.js';
 import { URI } from '../../../../../../base/common/uri.js';
 import { findDevContainerSample } from '../../../../../../platform/agentHost/common/devContainerSamples.js';
@@ -76,7 +76,7 @@ import { AgentCustomization, ChangesSummary, type ChatConfigState, ChatInteracti
 import { SessionOriginKind, type SessionOrigin } from '../../../../../../platform/agentHost/common/state/protocol/channels-session/state.js';
 import { isActionKnownToVersion } from '../../../../../../platform/agentHost/common/state/protocol/version/registry.js';
 import { ActionType, isChatAction, isSessionAction, NotificationType, type SessionSummaryChanges } from '../../../../../../platform/agentHost/common/state/sessionActions.js';
-import { AHP_SESSION_NOT_FOUND, AhpErrorCodes, JsonRpcErrorCodes, ProtocolError } from '../../../../../../platform/agentHost/common/state/sessionProtocol.js';
+import { AHP_SESSION_NOT_FOUND, AhpErrorCodes, ClientProtocolError, JsonRpcErrorCodes, ProtocolError } from '../../../../../../platform/agentHost/common/state/sessionProtocol.js';
 import { AgentCapabilities, AgentInfo, buildChatUri, buildSubagentChatUri, DEFAULT_CHAT_ID, getSessionChatResource, getSessionRelatedPullRequestUrls, isChatInSessionReadAggregate, isSessionChatArchived, isSessionStatusArchived, isSessionStatusRead, readSessionCreationReference, readSessionEhcliAdoptable, readFolderGitHubState, readFolderScopeGitState, readSessionGitData, readSessionExternal, parseSessionGitHubData, readSessionGitHubData, readSessionGitState, readWorkingDirectoryKey, readWorkingDirectoryKeys, readWorkingDirectoryScopeId, readWorkingDirectoryScopeIds, withMigratedSessionGitHubState, withSessionGitHubData, readSessionMultiRootMetadata, readSessionScratchFolders, readSessionSourceControlState, readSessionWorkspaceless, ROOT_STATE_URI, SESSION_META_MULTI_ROOT_KEY, SessionMeta, SessionSourceControlOutcome, StateComponents, withSessionCreationReference, withSessionExternal, withSessionMultiRootMetadata, withSessionStatusFlag, withSessionWorkspaceless, withWorkingDirectoryKey, withWorkingDirectoryScopeId, type ChatState, type ChatSummary, type ISessionCreationReference as IProtocolSessionCreationReference, type ISessionGitHubState, type ISessionGitState, type ISessionMultiRootMetadata } from '../../../../../../platform/agentHost/common/state/sessionState.js';
 import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
@@ -1997,7 +1997,7 @@ export class AgentHostSessionAdapter extends Disposable implements ISession {
 			?? [];
 		// As the Changes list them: a session of several folders, also with one in no repository, or of several repositories
 		const isSeveral = scopes.length > 1 || (workspace?.folders.length ?? 0) > 1;
-		const scope = isSeveral ? scopes.find(candidate => extUriBiasedIgnorePathCase.isEqual(candidate.root, repositoryRoot))?.scope : undefined;
+		const scope = isSeveral ? scopes.find(candidate => this._uriIdentityService.extUri.isEqual(candidate.root, repositoryRoot))?.scope : undefined;
 		return scope ? (this._options.mapWorkingDirectoryToHost?.(scope) ?? scope).toString() : undefined;
 	}
 
@@ -3562,6 +3562,12 @@ interface INewSessionConstructionContext {
 	readonly initialConfigValues?: Record<string, unknown>;
 	readonly resolveInitialPermissionConfig?: (config: ResolveSessionConfigResult) => Record<string, unknown>;
 	readonly initialModeId?: string;
+	/**
+	 * Isolation, as draft choices name it, and base branch, written under the keys the host's schema advertises on the first
+	 * configuration resolution, unless the user chose them meanwhile or the host does not offer them. A draft configuration
+	 * names them, as the template it carries leaves them out.
+	 */
+	readonly initialWorktreeConfiguration?: ISessionWorktreeConfiguration;
 	/** Pull request the backend session is created from; requires a host that supports pull request sessions. */
 	readonly initialPullRequestUrl?: string;
 	/** Provider-owned Automation values restored before the first configuration resolution. */
@@ -3750,6 +3756,7 @@ class NewSession extends Disposable {
 	private readonly _initialSessionTemplate: IAutomationSessionTemplate | undefined;
 	private readonly _resolveInitialPermissionConfig: INewSessionConstructionContext['resolveInitialPermissionConfig'];
 	private readonly _initialModeId: string | undefined;
+	private readonly _initialWorktreeConfiguration: ISessionWorktreeConfiguration | undefined;
 	private readonly _initialPullRequestUrl: string | undefined;
 	readonly modelConfiguration: AutomationModelConfiguration;
 	get initialMetadata(): Record<string, unknown> | undefined { return this._initialMetadata; }
@@ -3798,6 +3805,7 @@ class NewSession extends Disposable {
 		this._initialSessionTemplate = initialSessionTemplate;
 		this._resolveInitialPermissionConfig = ctx.resolveInitialPermissionConfig;
 		this._initialModeId = ctx.initialModeId;
+		this._initialWorktreeConfiguration = ctx.initialWorktreeConfiguration;
 		this._initialPullRequestUrl = ctx.initialPullRequestUrl;
 
 		const resource = URI.from({ scheme: ctx.resourceScheme, path: `/${generateUuid()}` });
@@ -4102,6 +4110,31 @@ class NewSession extends Disposable {
 		return promise;
 	}
 
+	/** The isolation and base branch it is created with, until its host resolved its configuration and they are written. */
+	get pendingWorktreeConfiguration(): ISessionWorktreeConfiguration | undefined {
+		return this._hasResolvedConfig ? undefined : this._initialWorktreeConfiguration;
+	}
+
+	/** The initial isolation and base branch under the keys `config`'s schema advertises, those it offers and the user chose none of. */
+	private _getInitialWorktreeConfig(config: ResolveSessionConfigResult): Record<string, unknown> | undefined {
+		const configuration = this._initialWorktreeConfiguration;
+		if (!configuration) {
+			return undefined;
+		}
+		const workspace = getSessionWorkspaceProperties(config.schema);
+		const values: Record<string, unknown> = {};
+		if (configuration.isolationMode && workspace.isolation && !this.wasConfigValueExplicitlySet(workspace.isolation.key)) {
+			const value = writeSessionIsolation(workspace.isolation, configuration.isolationMode === 'workspace' ? 'folder' : configuration.isolationMode);
+			if (value !== undefined) {
+				values[workspace.isolation.key] = value;
+			}
+		}
+		if (configuration.branch && workspace.baseBranch && !this.wasConfigValueExplicitlySet(workspace.baseBranch.key)) {
+			values[workspace.baseBranch.key] = configuration.branch;
+		}
+		return values;
+	}
+
 	async waitForConfigResolution(): Promise<void> {
 		while (this._configResolution) {
 			await raceCancellationError(this._configResolution, this.cancellationToken);
@@ -4228,13 +4261,32 @@ class NewSession extends Disposable {
 			let result = discovered;
 			if (!this._hasResolvedConfig || !this._config) {
 				const permissions = !this._hasResolvedConfig ? this._resolveInitialPermissionConfig?.(discovered) : undefined;
-				const initial = { ...filterSessionConfigValues(discovered.schema, normalizeAgentHostApprovalConfig(this._configurationService, discovered, values ?? {})), ...permissions };
+				const worktree = !this._hasResolvedConfig ? this._getInitialWorktreeConfig(discovered) : undefined;
+				const initial = { ...filterSessionConfigValues(discovered.schema, normalizeAgentHostApprovalConfig(this._configurationService, discovered, values ?? {})), ...worktree, ...permissions };
 				if (Object.entries(initial).some(([key, value]) => !equals(value, discovered.values[key]))) {
-					result = await connection.resolveSessionConfig({
+					const resolveWith = (config: Record<string, unknown>) => connection.resolveSessionConfig({
 						provider: this.agentProvider,
 						workingDirectory: this.workspaceUri,
-						config: { ...filterSessionConfigValues(discovered.schema, discovered.values), ...initial },
+						config: { ...filterSessionConfigValues(discovered.schema, discovered.values), ...config },
 					});
+					try {
+						result = await resolveWith(initial);
+					} catch (error) {
+						// Only a host that answered refusing them, as one refuses a branch its repository no longer has, rather than a
+						// lost connection, a cancellation or missing authentication, which leave them to be sent again
+						const refused = error instanceof ProtocolError && !(error instanceof ClientProtocolError) && error.code !== AhpErrorCodes.AuthRequired;
+						if (!refused || !worktree || Object.keys(worktree).length === 0 || seq !== this._configRequestSeq) {
+							throw error;
+						}
+						// This resolution only goes without the isolation and base branch it is created with, at the host's own, rather
+						// than the draft not resolving. Until it resolves, a draft that replaces it is still created with them.
+						this._logService.warn(`[${this._providerId}] The agent host did not resolve the initial configuration with its isolation and base branch; resolving without them`, error);
+						const withoutWorktree = { ...initial };
+						for (const key of Object.keys(worktree)) {
+							delete withoutWorktree[key];
+						}
+						result = await resolveWith(withoutWorktree);
+					}
 					if (seq !== this._configRequestSeq) {
 						return false;
 					}
@@ -6229,7 +6281,7 @@ export abstract class BaseAgentHostSessionsProvider extends Disposable implement
 		workspace: ISessionWorkspace | undefined,
 		quickChat: boolean,
 		initialMetadata?: Record<string, unknown>,
-		initialAutomationConfiguration?: IAutomationSessionConfiguration,
+		initialAutomationConfiguration?: ISessionDraftConfiguration,
 		initialModelId?: string,
 		initialModelConfiguration?: Readonly<Record<string, string | number | boolean | null>>,
 		initialPermissionId?: string,
@@ -6284,6 +6336,11 @@ export abstract class BaseAgentHostSessionsProvider extends Disposable implement
 				logService: this._logService,
 				initialConfigValues,
 				initialModeId,
+				// A draft's isolation and base branch, which its template leaves to the definition
+				initialWorktreeConfiguration: quickChat || !initialAutomationConfiguration?.isolationMode && !initialAutomationConfiguration?.branch ? undefined : {
+					isolationMode: initialAutomationConfiguration.isolationMode,
+					branch: initialAutomationConfiguration.branch,
+				},
 				initialPullRequestUrl,
 				resolveInitialPermissionConfig: initialPermissionId ? config => {
 					const permissions = getAgentHostSessionPermissionConfig(sessionType.id, initialPermissionId, isAutoApprovePolicyRestricted(this._baseConfigurationService, config.schema), true, config);
@@ -6810,13 +6867,15 @@ export abstract class BaseAgentHostSessionsProvider extends Disposable implement
 		const workspace = resolvedConfig && getSessionWorkspaceProperties(resolvedConfig.schema);
 		const isolation = workspace?.isolation && readSessionIsolation(workspace.isolation, config[workspace.isolation.key]);
 		const branch = workspace?.baseBranch && config[workspace.baseBranch.key];
+		// Those it is created with until its host resolved its configuration
+		const pending = newSession.pendingWorktreeConfiguration;
 		return {
 			sessionTemplate,
 			modelId,
 			mode: typeof mode === 'string' ? mode : undefined,
 			permissionLevel: typeof permissionLevel === 'string' ? permissionLevel : undefined,
-			isolationMode: isolation === 'folder' ? 'workspace' : isolation,
-			branch: typeof branch === 'string' ? branch : undefined,
+			isolationMode: pending ? pending.isolationMode : isolation === 'folder' ? 'workspace' : isolation,
+			branch: pending ? pending.branch : typeof branch === 'string' ? branch : undefined,
 		};
 	}
 
@@ -7448,7 +7507,7 @@ export abstract class BaseAgentHostSessionsProvider extends Disposable implement
 
 	getAgentMergeClientStateObservable(sessionId: string, chat?: URI, repository?: URI): IObservable<IAgentMergeClientState | undefined> {
 		let byChat = this._agentMergeSessionStateObservables.get(sessionId);
-		const cacheKey = `${chat?.toString() ?? ''}\u0001${repository ? extUriBiasedIgnorePathCase.getComparisonKey(repository) : ''}`;
+		const cacheKey = `${chat?.toString() ?? ''}\u0001${repository ? this._uriIdentityService.extUri.getComparisonKey(repository) : ''}`;
 		const existing = byChat?.get(cacheKey);
 		if (existing) {
 			return existing;
@@ -7513,7 +7572,7 @@ export abstract class BaseAgentHostSessionsProvider extends Disposable implement
 		// A repository's own folder's value: a repository found in a folder has that folder's
 		const workspace = session.workspace.get();
 		const resource = repository
-			? workspace?.repositories?.find(candidate => extUriBiasedIgnorePathCase.isEqual(candidate.root, repository))?.folder ?? repository
+			? workspace?.repositories?.find(candidate => this._uriIdentityService.extUri.isEqual(candidate.root, repository))?.folder ?? repository
 			: (chatAdapter ? chatAdapter.workspace.get() : workspace)?.folders[0]?.root;
 		const inspected = resource ? this._baseConfigurationService.inspect<readonly string[]>(gitHubPullRequestMarkReadyIgnoredChecksSetting, { resource }) : undefined;
 		return inspected?.workspaceFolderValue ?? inspected?.workspaceValue;
