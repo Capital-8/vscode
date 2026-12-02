@@ -7,6 +7,7 @@ import assert from 'assert';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import type { IAgentModelSource } from '../../common/agent.js';
 import { BYOK_ENDPOINTS_MODEL_SOURCE_FORMAT, type IByokEndpointsDefinition } from '../../common/byokModelSource.js';
+import { MODEL_ROUTER_MODEL_SOURCE_FORMAT } from '../../common/modelRouter.js';
 import { describeCopilotModelSource, getCopilotModelSourceModels } from '../../node/copilot/copilotModelSources.js';
 
 suite('Copilot model sources', () => {
@@ -75,5 +76,27 @@ suite('Copilot model sources', () => {
 			movedEndpoint: [false, true, true],
 			otherRegistration: [false, false, false],
 		});
+	});
+
+	test('reads a model router, which takes no credential, and declines one it cannot route with', () => {
+		const describe = (fileName: unknown, content: unknown) => {
+			try {
+				return describeCopilotModelSource({ id: 'routers/daily', format: MODEL_ROUTER_MODEL_SOURCE_FORMAT, definition: { fileName, content } });
+			} catch (error) {
+				return (error as Error).message;
+			}
+		};
+		const content = 'version: 1\ndescription: Daily.\nroutes:\n  - model: a\n    when: A.\n  - model: b\n    when: B.\n';
+		assert.deepStrictEqual([
+			describe('daily.model-router.yaml', content),
+			describe('daily.model-router.yaml', 'version: 2\n'),
+			describe('daily.yaml', content),
+			describe('daily.model-router.yaml', undefined),
+		], [
+			{},
+			'daily.model-router.yaml has errors: Unsupported version `2`. This version of VS Code reads version 1.',
+			'The model router definition is not valid.',
+			'The model router definition is not valid.',
+		]);
 	});
 });
